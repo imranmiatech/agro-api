@@ -1,4 +1,9 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { MailService } from '../../mail/mail.service.js';
 import { OtpType } from '../../generated/prisma/enums.js';
@@ -68,15 +73,28 @@ export class OtpService {
     console.log(`========================================\n`);
 
     // Dispatch email notification based on type
-    if (type === 'FORGOT_PASSWORD') {
-      await this.mailService.sendPasswordResetEmail(email, otpCode, expiresInMinutes);
-    } else {
-      await this.mailService.sendOtpEmail(email, otpCode, expiresInMinutes);
+    const emailSent =
+      type === 'FORGOT_PASSWORD'
+        ? await this.mailService.sendPasswordResetEmail(email, otpCode, expiresInMinutes)
+        : await this.mailService.sendOtpEmail(email, otpCode, expiresInMinutes);
+
+    if (!emailSent) {
+      this.logger.error(
+        `OTP email delivery failed for ${email} (type=${type}). Check SMTP/Brevo/Resend configuration.`,
+      );
+      if (process.env.NODE_ENV === 'production') {
+        throw new ServiceUnavailableException(
+          'Unable to send verification email right now. Please try again shortly or contact support.',
+        );
+      }
     }
 
     return {
-      message: options.message || 'Verification OTP has been sent to your email address.',
+      message: emailSent
+        ? options.message || 'Verification OTP has been sent to your email address.'
+        : 'Email delivery failed in development mode. Check backend logs or use the dev OTP code.',
       email,
+      emailSent,
       expiresInSeconds: expiresInMinutes * 60,
       debugOtp: process.env.NODE_ENV !== 'production' ? otpCode : undefined,
     };

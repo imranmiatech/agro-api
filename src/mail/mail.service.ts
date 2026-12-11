@@ -1,35 +1,245 @@
 import { Injectable, Logger } from '@nestjs/common';
 import nodemailer, { type Transporter } from 'nodemailer';
 
+interface EmailPayload {
+  from: string;
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+  context: string;
+}
+
 @Injectable()
 export class MailService {
   private readonly logger = new Logger(MailService.name);
+  private readonly smtpHost: string;
+  private readonly smtpPort: number;
+  private readonly smtpSecure: boolean;
+  private readonly smtpUser: string;
+  private readonly smtpPass: string;
   private transporter: Transporter;
 
   constructor() {
-    const host = process.env.SMTP_HOST || 'smtp.gmail.com';
-    const port = Number(process.env.SMTP_PORT || 465);
-    const secure = process.env.SMTP_SECURE === 'true' || port === 465;
-    const user =
+    this.smtpHost = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+    this.smtpPort = Number(process.env.SMTP_PORT || 465);
+    this.smtpSecure = process.env.SMTP_SECURE === 'true' || this.smtpPort === 465;
+    this.smtpUser = (
       process.env.SMTP_USER ||
       process.env.email ||
-      'imranmiatech@gmail.com';
+      'imranmiatech@gmail.com'
+    ).trim();
     const rawPass =
       process.env.SMTP_PASS ||
       process.env.app_password ||
       'ayrx jzke qkrl urqs';
     // Gmail app passwords work best with spaces removed
-    const pass = rawPass.replace(/\s+/g, '');
+    this.smtpPass = rawPass.replace(/\s+/g, '');
 
-    this.transporter = nodemailer.createTransport({
-      host,
+    this.transporter = this.createSmtpTransporter(this.smtpPort, this.smtpSecure);
+
+    if (process.env.BREVO_API_KEY) {
+      this.logger.log('Mail transport initialized: Brevo HTTPS API (primary) + SMTP fallback');
+    } else if (process.env.RESEND_API_KEY) {
+      this.logger.log('Mail transport initialized: Resend HTTPS API (primary) + SMTP fallback');
+    } else {
+      this.logger.log(
+        `Mail transport initialized: SMTP ${this.smtpHost}:${this.smtpPort} (secure=${this.smtpSecure}, user=${this.smtpUser})`,
+      );
+    }
+  }
+
+  private createSmtpTransporter(port: number, secure: boolean): Transporter {
+    return nodemailer.createTransport({
+      host: this.smtpHost,
       port,
       secure,
+      requireTLS: !secure,
+      family: 4,
+      connectionTimeout: 15000,
+      greetingTimeout: 15000,
+      socketTimeout: 20000,
       auth: {
-        user,
-        pass,
+        user: this.smtpUser,
+        pass: this.smtpPass,
       },
-    });
+    } as any);
+  }
+
+  private parseSender(fromHeader: string): { name: string; email: string } {
+    const match = fromHeader.match(/^\s*"?([^"<]+?)"?\s*<\s*([^>]+)\s*>\s*$/);
+    if (match) {
+      return { name: match[1].trim(), email: match[2].trim() };
+    }
+    return {
+      name: 'Krisikunjo Marketplace',
+      email: fromHeader.trim() || this.smtpUser,
+    };
+  }
+
+  private async sendViaBrevo(payload: EmailPayload): Promise<boolean> {
+    const apiKey = process.env.BREVO_API_KEY?.trim();
+    if (!apiKey) return false;
+
+    const sender = this.parseSender(payload.from);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        headers: {
+          'api-key': apiKey,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          sender,
+          to: [{ email: payload.to }],
+          subject: payload.subject,
+          htmlContent: payload.html,
+          textContent: payload.text,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        this.logger.error(
+          `Brevo API failed for ${payload.context} -> ${payload.to} (${res.status}): ${body}`,
+        );
+        return false;
+      }
+
+      const data = (await res.json().catch(() => ({}))) as { messageId?: string };
+      this.logger.log(
+        `${payload.context} sent via Brevo HTTPS API to ${payload.to}. MessageId: ${data.messageId || 'ok'}`,
+      );
+      return true;
+    } catch (error) {
+      this.logger.error(`Brevo API request error for ${payload.context} -> ${payload.to}:`, error);
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async sendViaResend(payload: EmailPayload): Promise<boolean> {
+    const apiKey = process.env.RESEND_API_KEY?.trim();
+    if (!apiKey) return false;
+
+    const from = (process.env.RESEND_FROM || payload.from).trim();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from,
+          to: [payload.to],
+          subject: payload.subject,
+          html: payload.html,
+          text: payload.text,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        this.logger.error(
+          `Resend API failed for ${payload.context} -> ${payload.to} (${res.status}): ${body}`,
+        );
+        return false;
+      }
+
+      const data = (await res.json().catch(() => ({}))) as { id?: string };
+      this.logger.log(
+        `${payload.context} sent via Resend HTTPS API to ${payload.to}. Id: ${data.id || 'ok'}`,
+      );
+      return true;
+    } catch (error) {
+      this.logger.error(`Resend API request error for ${payload.context} -> ${payload.to}:`, error);
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Unified email dispatcher:
+   * 1) Brevo HTTPS API (if BREVO_API_KEY set - ideal for Render Free Tier where SMTP ports are blocked)
+   * 2) Resend HTTPS API (if RESEND_API_KEY set)
+   * 3) SMTP over IPv4 with automatic 465 <-> 587 fallback for Gmail
+   */
+  private async deliverEmail(payload: EmailPayload): Promise<boolean> {
+    if (process.env.BREVO_API_KEY) {
+      const sent = await this.sendViaBrevo(payload);
+      if (sent) return true;
+    }
+
+    if (process.env.RESEND_API_KEY) {
+      const sent = await this.sendViaResend(payload);
+      if (sent) return true;
+    }
+
+    try {
+      const info = await this.transporter.sendMail({
+        from: payload.from,
+        to: payload.to,
+        subject: payload.subject,
+        text: payload.text,
+        html: payload.html,
+      });
+      this.logger.log(
+        `${payload.context} sent via SMTP (${this.smtpHost}:${this.smtpPort}) to ${payload.to}. MessageId: ${info.messageId}`,
+      );
+      return true;
+    } catch (primaryErr: any) {
+      const errCode = primaryErr?.code || '';
+      const isConnectionErr = [
+        'ETIMEDOUT',
+        'ECONNREFUSED',
+        'ESOCKET',
+        'ENETUNREACH',
+        'EHOSTUNREACH',
+        'ECONNRESET',
+      ].includes(errCode);
+
+      if (isConnectionErr && this.smtpHost.includes('gmail.com')) {
+        const altPort = this.smtpPort === 465 ? 587 : 465;
+        const altSecure = altPort === 465;
+        this.logger.warn(
+          `Primary SMTP ${this.smtpHost}:${this.smtpPort} failed (${errCode}). Retrying via port ${altPort} (secure=${altSecure})...`,
+        );
+        try {
+          const fallbackTransporter = this.createSmtpTransporter(altPort, altSecure);
+          const info = await fallbackTransporter.sendMail({
+            from: payload.from,
+            to: payload.to,
+            subject: payload.subject,
+            text: payload.text,
+            html: payload.html,
+          });
+          this.logger.log(
+            `${payload.context} sent via SMTP fallback (${this.smtpHost}:${altPort}) to ${payload.to}. MessageId: ${info.messageId}`,
+          );
+          return true;
+        } catch (fallbackErr: any) {
+          this.logger.error(
+            `Failed to send ${payload.context} to ${payload.to} on both ports ${this.smtpPort} & ${altPort}. ` +
+              `Hint: Cloud hosts like Render Free Tier block outbound SMTP — set BREVO_API_KEY or RESEND_API_KEY to send over HTTPS.`,
+            fallbackErr,
+          );
+          return false;
+        }
+      }
+
+      this.logger.error(`Failed to send ${payload.context} to ${payload.to}:`, primaryErr);
+      return false;
+    }
   }
 
   async sendOtpEmail(to: string, otp: string, expiresInMinutes = 5): Promise<boolean> {
@@ -88,22 +298,14 @@ export class MailService {
     </html>
     `;
 
-    try {
-      const info = await this.transporter.sendMail({
-        from,
-        to,
-        subject: `[Krisikunjo] Your Vendor Verification Code: ${otp}`,
-        text: `Your Krisikunjo vendor verification code is: ${otp}. It will expire in ${expiresInMinutes} minutes.`,
-        html,
-      });
-
-      this.logger.log(`OTP email sent successfully to ${to}. MessageId: ${info.messageId}`);
-      return true;
-    } catch (error) {
-      this.logger.error(`Failed to send OTP email to ${to}:`, error);
-      // We log but don't crash so the flow can still return debugOtp in development
-      return false;
-    }
+    return this.deliverEmail({
+      from,
+      to,
+      subject: `[Krisikunjo] Your Vendor Verification Code: ${otp}`,
+      text: `Your Krisikunjo vendor verification code is: ${otp}. It will expire in ${expiresInMinutes} minutes.`,
+      html,
+      context: 'OTP email',
+    });
   }
 
   async sendPasswordResetEmail(to: string, otp: string, expiresInMinutes = 10): Promise<boolean> {
@@ -162,21 +364,14 @@ export class MailService {
     </html>
     `;
 
-    try {
-      const info = await this.transporter.sendMail({
-        from,
-        to,
-        subject: `[Krisikunjo] Password Reset Code: ${otp}`,
-        text: `Your Krisikunjo password reset verification code is: ${otp}. It will expire in ${expiresInMinutes} minutes.`,
-        html,
-      });
-
-      this.logger.log(`Password reset email sent to ${to}. MessageId: ${info.messageId}`);
-      return true;
-    } catch (error) {
-      this.logger.error(`Failed to send password reset email to ${to}:`, error);
-      return false;
-    }
+    return this.deliverEmail({
+      from,
+      to,
+      subject: `[Krisikunjo] Password Reset Code: ${otp}`,
+      text: `Your Krisikunjo password reset verification code is: ${otp}. It will expire in ${expiresInMinutes} minutes.`,
+      html,
+      context: 'Password reset email',
+    });
   }
 
   /**
@@ -257,21 +452,14 @@ export class MailService {
     </html>
     `;
 
-    try {
-      const info = await this.transporter.sendMail({
-        from,
-        to,
-        subject: `[Krisikunjo] Thank You for Contacting Us - "${subject}"`,
-        text: `Hello ${name},\n\nThank you for reaching out to Krisikunjo! We have received your inquiry regarding "${subject}". Our specialist team will get back to you shortly.\n\nBest regards,\nKrisikunjo Support Team`,
-        html,
-      });
-
-      this.logger.log(`Contact Thank You email sent to ${to}. MessageId: ${info.messageId}`);
-      return true;
-    } catch (error) {
-      this.logger.error(`Failed to send Contact Thank You email to ${to}:`, error);
-      return false;
-    }
+    return this.deliverEmail({
+      from,
+      to,
+      subject: `[Krisikunjo] Thank You for Contacting Us - "${subject}"`,
+      text: `Hello ${name},\n\nThank you for reaching out to Krisikunjo! We have received your inquiry regarding "${subject}". Our specialist team will get back to you shortly.\n\nBest regards,\nKrisikunjo Support Team`,
+      html,
+      context: 'Contact Thank You email',
+    });
   }
 
   /**
@@ -354,21 +542,14 @@ export class MailService {
     </html>
     `;
 
-    try {
-      const info = await this.transporter.sendMail({
-        from,
-        to,
-        subject: `[Krisikunjo] Your Inquiry Has Been Resolved: "${subject}"`,
-        text: `Hello ${name},\n\nYour inquiry regarding "${subject}" has been resolved by our support team.\n\nResolution details: ${replyMessage || 'Your issue has been resolved.'}\n\nThank you for choosing Krisikunjo!\n\nBest regards,\nKrisikunjo Team`,
-        html,
-      });
-
-      this.logger.log(`Resolution email sent to ${to}. MessageId: ${info.messageId}`);
-      return true;
-    } catch (error) {
-      this.logger.error(`Failed to send resolution email to ${to}:`, error);
-      return false;
-    }
+    return this.deliverEmail({
+      from,
+      to,
+      subject: `[Krisikunjo] Your Inquiry Has Been Resolved: "${subject}"`,
+      text: `Hello ${name},\n\nYour inquiry regarding "${subject}" has been resolved by our support team.\n\nResolution details: ${replyMessage || 'Your issue has been resolved.'}\n\nThank you for choosing Krisikunjo!\n\nBest regards,\nKrisikunjo Team`,
+      html,
+      context: 'Contact resolution email',
+    });
   }
 
   /**
@@ -487,21 +668,14 @@ export class MailService {
     </html>
     `;
 
-    try {
-      const info = await this.transporter.sendMail({
-        from,
-        to,
-        subject: `[Krisikunjo] Consultation #${ticketNumber} Resolved - Thank You!`,
-        text: `Hello ${farmerName},\n\nThank you for choosing Krisikunjo Expert Consultation! Your ticket #${ticketNumber} regarding "${subject}" has been marked as Resolved by our agricultural specialist${expertName ? ` (${expertName})` : ''}.\n\n${latestAdvice ? `Specialist Advice:\n${latestAdvice}\n\n` : ''}We hope this advice assists your harvest. You can review and rate your consultation on your dashboard anytime.\n\nWarm regards,\nKrisikunjo Agri Advisory Team`,
-        html,
-      });
-
-      this.logger.log(`Consultation Resolved Thank You email sent to ${to}. MessageId: ${info.messageId}`);
-      return true;
-    } catch (error) {
-      this.logger.error(`Failed to send consultation resolved email to ${to}:`, error);
-      return false;
-    }
+    return this.deliverEmail({
+      from,
+      to,
+      subject: `[Krisikunjo] Consultation #${ticketNumber} Resolved - Thank You!`,
+      text: `Hello ${farmerName},\n\nThank you for choosing Krisikunjo Expert Consultation! Your ticket #${ticketNumber} regarding "${subject}" has been marked as Resolved by our agricultural specialist${expertName ? ` (${expertName})` : ''}.\n\n${latestAdvice ? `Specialist Advice:\n${latestAdvice}\n\n` : ''}We hope this advice assists your harvest. You can review and rate your consultation on your dashboard anytime.\n\nWarm regards,\nKrisikunjo Agri Advisory Team`,
+      html,
+      context: 'Consultation resolved email',
+    });
   }
 
   /**
@@ -601,21 +775,14 @@ export class MailService {
     </html>
     `;
 
-    try {
-      const info = await this.transporter.sendMail({
-        from,
-        to,
-        subject: `[Krisikunjo] Soil Test Booked Successfully - #${requestNumber}`,
-        text: `Hello ${farmerName},\n\nYour soil test request #${requestNumber} (${packageName}) has been booked and paid (${amount} BDT). Please prepare your soil sample labeled with #${requestNumber}.\n\nThank you,\nKrisikunjo AgriLab Diagnostic Team`,
-        html,
-      });
-
-      this.logger.log(`Soil test booking email sent to ${to}. MessageId: ${info.messageId}`);
-      return true;
-    } catch (error) {
-      this.logger.error(`Failed to send soil test booking email to ${to}:`, error);
-      return false;
-    }
+    return this.deliverEmail({
+      from,
+      to,
+      subject: `[Krisikunjo] Soil Test Booked Successfully - #${requestNumber}`,
+      text: `Hello ${farmerName},\n\nYour soil test request #${requestNumber} (${packageName}) has been booked and paid (${amount} BDT). Please prepare your soil sample labeled with #${requestNumber}.\n\nThank you,\nKrisikunjo AgriLab Diagnostic Team`,
+      html,
+      context: 'Soil test booking email',
+    });
   }
 
   /**
@@ -689,21 +856,14 @@ export class MailService {
     </html>
     `;
 
-    try {
-      const info = await this.transporter.sendMail({
-        from,
-        to,
-        subject: `[Krisikunjo] Your Soil Diagnostic Report is Ready! - #${requestNumber}`,
-        text: `Hello ${farmerName},\n\nYour soil diagnostic report for #${requestNumber} is ready with an overall score of ${overallHealthScore}/100. Visit ${requestsUrl} to view and download your full PDF certificate.\n\nWarm regards,\nKrisikunjo AgriLab Team`,
-        html,
-      });
-
-      this.logger.log(`Soil test report published email sent to ${to}. MessageId: ${info.messageId}`);
-      return true;
-    } catch (error) {
-      this.logger.error(`Failed to send soil test report published email to ${to}:`, error);
-      return false;
-    }
+    return this.deliverEmail({
+      from,
+      to,
+      subject: `[Krisikunjo] Your Soil Diagnostic Report is Ready! - #${requestNumber}`,
+      text: `Hello ${farmerName},\n\nYour soil diagnostic report for #${requestNumber} is ready with an overall score of ${overallHealthScore}/100. Visit ${requestsUrl} to view and download your full PDF certificate.\n\nWarm regards,\nKrisikunjo AgriLab Team`,
+      html,
+      context: 'Soil test report published email',
+    });
   }
 }
 

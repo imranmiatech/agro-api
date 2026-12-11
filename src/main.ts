@@ -1,5 +1,11 @@
 import 'dotenv/config';
+import dns from 'dns';
+import net from 'net';
 import { join } from 'path';
+
+// Prefer IPv4 first on Node 22+ to avoid Happy Eyeballs IPv6 timeouts on Neon DB & Gmail SMTP
+dns.setDefaultResultOrder('ipv4first');
+net.setDefaultAutoSelectFamilyAttemptTimeout(5000);
 import { ValidationPipe } from '@nestjs/common';
 import { NestFactory, Reflector } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
