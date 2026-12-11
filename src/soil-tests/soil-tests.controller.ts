@@ -43,10 +43,22 @@ export class SoilTestsController {
   @HttpCode(HttpStatus.CREATED)
   @ResponseMessage('Soil test booked successfully')
   @ApiOperation({
-    summary: 'Submit new soil test request',
+    summary: 'Submit new soil test request (Stripe)',
   })
   async create(@Body() dto: any) {
     return this.soilTestsService.create(dto);
+  }
+
+  @Post('bkash/initiate')
+  @HttpCode(HttpStatus.CREATED)
+  @ResponseMessage('bKash checkout session initiated for soil test')
+  @ApiOperation({
+    summary: 'Initiate Soil Test Booking Payment via bKash',
+    description:
+      'Creates a pending soil test booking and returns a bKash Tokenized Checkout URL.',
+  })
+  async initiateBkash(@Body() dto: any) {
+    return this.soilTestsService.initiateBkashSoilTest(dto);
   }
 
   @Patch(':id/status')

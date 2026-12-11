@@ -19,6 +19,8 @@ model SoilTestRequest {
   paymentStatus   String    @default("Paid")
   transactionId   String?
   stripePaymentId String?
+  bkashPaymentId  String?
+  bkashTrxId      String?
   status          String    @default("Pending Pickup")
   requestDate     DateTime  @default(now())
   completedDate   DateTime?
@@ -29,5 +31,6 @@ model SoilTestRequest {
   @@index([status])
   @@index([paymentStatus])
   @@index([createdAt])
+  @@index([bkashPaymentId])
   @@map("soil_test_requests")
 }

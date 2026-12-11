@@ -516,6 +516,7 @@ export class MailService {
     district: string,
     upazila: string,
     transactionId?: string,
+    paymentMethod = 'Stripe',
   ): Promise<boolean> {
     const from =
       process.env.SMTP_FROM ||
@@ -554,7 +555,7 @@ export class MailService {
           </div>
           <div class="divider"></div>
           <div style="text-align: center;">
-            <span class="badge">&#10003; Soil Test Booked &amp; Paid (Stripe Verified)</span>
+            <span class="badge">&#10003; Soil Test Booked &amp; Paid (${paymentMethod} Verified)</span>
           </div>
           <div class="greeting">Dear ${farmerName || 'Farmer'},</div>
           <p class="message-body">
@@ -574,7 +575,7 @@ export class MailService {
             ${
               transactionId
                 ? `<div class="info-row">
-                    <span class="info-label">Stripe Transaction:</span>
+                    <span class="info-label">${paymentMethod} Transaction:</span>
                     <span class="info-val"> ${transactionId}</span>
                    </div>`
                 : ''

@@ -2,6 +2,7 @@ import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { MailService } from '../mail/mail.service.js';
 import { StripeService } from '../billing/stripe.service.js';
+import { BkashService } from '../billing/bkash.service.js';
 import { SoilPdfService } from './soil-pdf.service.js';
 import { NotificationService } from '../notification/notification.service.js';
 import { NotificationType, Role } from '../generated/prisma/enums.js';
@@ -54,6 +55,8 @@ export interface SoilTestRequest {
   pickupMethod: string;
   paymentMethod: string;
   transactionId?: string;
+  bkashPaymentId?: string;
+  bkashTrxId?: string;
   paymentStatus: 'Paid' | 'Pending Payment';
   status: SoilTestStatus;
   requestDate: string;
@@ -71,6 +74,7 @@ export class SoilTestsService {
     private readonly prisma: PrismaService,
     private readonly mailService: MailService,
     private readonly stripeService: StripeService,
+    private readonly bkashService: BkashService,
     private readonly soilPdfService: SoilPdfService,
     private readonly notificationService: NotificationService,
   ) {}
@@ -110,7 +114,9 @@ export class SoilTestsService {
       amount: Number(r.amount),
       pickupMethod: r.pickupMethod,
       paymentMethod: r.paymentMethod,
-      transactionId: r.transactionId || undefined,
+      transactionId: r.transactionId || r.bkashTrxId || undefined,
+      bkashPaymentId: r.bkashPaymentId || undefined,
+      bkashTrxId: r.bkashTrxId || undefined,
       paymentStatus: (r.paymentStatus as 'Paid' | 'Pending Payment') || 'Paid',
       status: r.status as SoilTestStatus,
       requestDate: formattedRequestDate,
@@ -235,6 +241,87 @@ export class SoilTestsService {
     });
 
     return this.formatRequest(created);
+  }
+
+  /**
+   * Initiates a Soil Test booking paid via bKash Tokenized Checkout.
+   */
+  async initiateBkashSoilTest(dto: any) {
+    const totalCount = await this.prisma.soilTestRequest.count();
+    const randomSuffix = Math.floor(100 + Math.random() * 900);
+    const generatedRequestNumber =
+      dto.requestNumber ||
+      dto.id ||
+      `SL-2026-${(1001 + totalCount).toString().padStart(4, '0')}-${randomSuffix}`;
+
+    const amount = Number(dto.amount) || 950;
+    const farmerName = String(dto.farmerName || 'Farmer').trim();
+    const phone = String(dto.phone || '').trim();
+
+    const created = await this.prisma.soilTestRequest.create({
+      data: {
+        requestNumber: generatedRequestNumber,
+        farmerName,
+        phone,
+        email:
+          dto.email ||
+          `${farmerName.toLowerCase().replace(/[^a-z0-9]/g, '') || 'farmer'}@gmail.com`,
+        district: dto.district || 'Bogura',
+        upazila: dto.upazila || 'Sadar Upazila',
+        villagePlot: dto.villagePlot || 'Plot #1',
+        landArea: dto.landArea || '3 Bigha',
+        targetCrop: dto.targetCrop || 'Seasonal Crops',
+        soilProblems: dto.soilProblems || null,
+        packageId: dto.packageId || 'pkg-standard',
+        packageName: dto.packageName || 'Standard Laboratory Soil Test',
+        amount,
+        pickupMethod: dto.pickupMethod || 'Courier Delivery',
+        paymentMethod: 'bKash',
+        paymentStatus: 'Pending Payment',
+        status: 'Pending Pickup',
+        requestDate: new Date(),
+      },
+    });
+
+    const clientBaseUrl = (
+      process.env.CLIENT_URL ||
+      process.env.FRONTEND_URL ||
+      'http://localhost:5174'
+    ).replace(/\/+$/, '');
+    const callbackURL = (
+      dto.callbackUrl || `${clientBaseUrl}/payment/bkash/callback`
+    ).split('?')[0];
+
+    try {
+      const bkashRes = await this.bkashService.createPayment({
+        amount,
+        merchantInvoiceNumber: created.requestNumber,
+        callbackURL,
+        payerReference: dto.bkashPhone || phone,
+      });
+
+      const updated = await this.prisma.soilTestRequest.update({
+        where: { id: created.id },
+        data: { bkashPaymentId: bkashRes.paymentID },
+      });
+
+      this.logger.log(
+        `Initiated bKash checkout for soil test #${updated.requestNumber} (paymentID: ${bkashRes.paymentID})`,
+      );
+
+      return {
+        soilTest: this.formatRequest(updated),
+        paymentID: bkashRes.paymentID,
+        bkashURL: bkashRes.bkashURL,
+        amount,
+        currency: 'BDT',
+      };
+    } catch (err: any) {
+      await this.prisma.soilTestRequest
+        .delete({ where: { id: created.id } })
+        .catch(() => {});
+      throw err;
+    }
   }
 
   async updateStatus(idOrNumber: string, status: string): Promise<SoilTestRequest> {

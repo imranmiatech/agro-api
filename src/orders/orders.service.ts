@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { StripeService } from '../billing/stripe.service.js';
+import { BkashService } from '../billing/bkash.service.js';
 import { BillingService } from '../billing/billing.service.js';
 import { NotificationService } from '../notification/notification.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
@@ -21,6 +22,7 @@ export class OrdersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly stripeService: StripeService,
+    private readonly bkashService: BkashService,
     private readonly billingService: BillingService,
     private readonly notificationService: NotificationService,
   ) {}
@@ -76,7 +78,10 @@ export class OrdersService {
       deliveryFee: order.deliveryFee,
       discount: order.discount,
       total: order.total,
-      transactionId: order.transactionId || order.stripePaymentIntentId,
+      transactionId:
+        order.transactionId || order.bkashTrxId || order.stripePaymentIntentId,
+      bkashPaymentId: order.bkashPaymentId || null,
+      bkashTrxId: order.bkashTrxId || null,
       courierName: order.courierName || 'KrishiKunjo Cold-Chain Logistics',
       trackingNumber: order.trackingNumber || `KK-TRK-${order.orderNumber.replace(/[^0-9]/g, '') || '9921'}`,
       estimatedDelivery: order.estimatedDelivery || '2-3 Business Days',
@@ -352,6 +357,40 @@ export class OrdersService {
 
     this.logger.log(`Created new order #${createdOrder.orderNumber} for ${createdOrder.customerName}`);
 
+    // If paid online via Stripe, immediately create vendor settlement records for Admin & Vendor tracking
+    if (paymentStatus === PaymentStatus.SUCCEEDED && stripePaymentIntentId) {
+      const vendorTotals = new Map<string, number>();
+      for (const item of createdOrder.items || []) {
+        if (item.vendorId) {
+          const itemTotal = Number(item.price) * Number(item.quantity);
+          vendorTotals.set(
+            item.vendorId,
+            (vendorTotals.get(item.vendorId) || 0) + itemTotal,
+          );
+        }
+      }
+      const vendorList = Array.from(vendorTotals.keys());
+      for (let i = 0; i < vendorList.length; i++) {
+        const vendorId = vendorList[i];
+        const vendorSum = vendorTotals.get(vendorId) || 0;
+        try {
+          await this.billingService.recordOrderSettlement({
+            orderId: createdOrder.orderNumber,
+            customerEmail: createdOrder.customerEmail,
+            vendorId,
+            totalAmount: vendorSum,
+            currency: 'bdt',
+            paymentGateway: 'STRIPE',
+            stripePaymentId: i === 0 ? stripePaymentIntentId : undefined,
+          });
+        } catch (e: any) {
+          this.logger.error(
+            `Error creating immediate Stripe settlement for order #${createdOrder.orderNumber}: ${e.message}`,
+          );
+        }
+      }
+    }
+
     // Trigger role-based notifications for Admin & involved Vendors
     void this.notificationService.notifyRole(Role.ADMIN, {
       type: NotificationType.ORDER,
@@ -375,6 +414,225 @@ export class OrdersService {
     }
 
     return this.formatOrder(createdOrder);
+  }
+
+  /**
+   * 1B. Initiate a new marketplace order paid via bKash Tokenized Checkout.
+   * Creates the order in PENDING state, obtains bkashURL from bKash sandbox/live API,
+   * stores bkashPaymentId on the order, and returns { order, paymentID, bkashURL }.
+   */
+  async initiateBkashOrder(
+    dto: CreateOrderDto,
+    userId?: string,
+    currentUser?: { id: string; email: string; role: string },
+  ) {
+    if (currentUser?.id) {
+      userId = currentUser.id;
+    }
+    if (!dto.customerEmail && currentUser?.email) {
+      dto.customerEmail = currentUser.email;
+    }
+
+    if (!dto.items || dto.items.length === 0) {
+      throw new BadRequestException('Order must contain at least one item');
+    }
+
+    const orderNumber = await this.generateUniqueOrderNumber();
+
+    const calculatedSubtotal = dto.items.reduce(
+      (sum, item) => sum + Number(item.price) * Number(item.quantity),
+      0,
+    );
+
+    let calculatedDelivery =
+      dto.deliveryFee !== undefined
+        ? Number(dto.deliveryFee)
+        : Math.max(...dto.items.map((i) => Number(i.deliveryCharge || 0)), 60);
+
+    if (calculatedSubtotal >= 2000 && dto.deliveryFee === undefined) {
+      calculatedDelivery = 0;
+    }
+
+    const discount = Number(dto.discount || 0);
+    const totalAmount = Math.max(
+      1,
+      calculatedSubtotal + calculatedDelivery - discount,
+    );
+
+    const nowFormatted = new Date().toLocaleString('en-GB', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
+
+    const initialMilestones = [
+      {
+        title: 'Order Placed',
+        description:
+          'Your agricultural supply order was registered and awaiting bKash confirmation.',
+        timestamp: nowFormatted,
+        completed: true,
+        current: true,
+      },
+      {
+        title: 'Order Confirmed & Agronomist Verified',
+        description:
+          'Verified by KrishiKunjo Regional Hub agronomist for batch quality.',
+        timestamp: 'Pending bKash Payment',
+        completed: false,
+        current: false,
+      },
+      {
+        title: 'Packed in Temperature-Controlled Seal',
+        description: 'Dispatched from Gazipur Agro Distribution Depot.',
+        timestamp: 'Pending Dispatch',
+        completed: false,
+      },
+      {
+        title: 'In Transit / Courier Handover',
+        description:
+          'Package in transit with regional cold-chain delivery vehicle.',
+        timestamp: 'Pending',
+        completed: false,
+      },
+      {
+        title: 'Farmgate Delivery',
+        description: 'Handover and signature verification at delivery address.',
+        timestamp: 'Estimated in 2-3 Days',
+        completed: false,
+      },
+    ];
+
+    const resolvedItems = await Promise.all(
+      dto.items.map(async (item) => {
+        let validProductId: string | null = null;
+        let validVendorId: string | null = item.vendorId || null;
+
+        if (item.productId) {
+          const prod = await this.prisma.product.findFirst({
+            where: {
+              OR: [
+                { id: String(item.productId) },
+                { slug: String(item.productId) },
+              ],
+            },
+            select: { id: true, vendorId: true },
+          });
+
+          if (prod) {
+            validProductId = prod.id;
+            if (!validVendorId && prod.vendorId) {
+              validVendorId = prod.vendorId;
+            }
+          }
+        }
+
+        return {
+          productId: validProductId,
+          productName: item.productName.trim(),
+          productImage: item.productImage.trim(),
+          category: item.category?.trim() || 'Agriculture',
+          sku: item.sku?.trim() || null,
+          price: Number(item.price),
+          quantity: Number(item.quantity) || 1,
+          deliveryCharge: Number(item.deliveryCharge || 0),
+          vendorId: validVendorId,
+        };
+      }),
+    );
+
+    let createdOrder: any = null;
+    let finalOrderNumber = orderNumber;
+    let createAttempts = 0;
+
+    while (!createdOrder && createAttempts < 3) {
+      createAttempts++;
+      try {
+        createdOrder = await this.prisma.order.create({
+          data: {
+            orderNumber: finalOrderNumber,
+            userId: userId || null,
+            customerName: dto.customerName.trim(),
+            customerEmail: dto.customerEmail.trim().toLowerCase(),
+            customerPhone: dto.customerPhone.trim(),
+            deliveryAddress: dto.deliveryAddress.trim(),
+            district: dto.district.trim(),
+            upazila: dto.upazila?.trim() || null,
+            city: dto.city?.trim() || null,
+            postalCode: dto.postalCode?.trim() || null,
+            notes: dto.notes?.trim() || 'bKash Tokenized Checkout',
+            subtotal: calculatedSubtotal,
+            deliveryFee: calculatedDelivery,
+            discount,
+            total: totalAmount,
+            paymentMethod: 'bKash',
+            paymentStatus: PaymentStatus.PENDING,
+            status: OrderStatus.PENDING,
+            courierName: 'KrishiKunjo Cold-Chain Logistics',
+            trackingNumber: `KK-TRK-${finalOrderNumber.replace(/[^0-9]/g, '')}`,
+            estimatedDelivery: '2-3 Business Days',
+            trackingMilestones: initialMilestones,
+            items: {
+              create: resolvedItems,
+            },
+          },
+          include: {
+            items: true,
+          },
+        });
+      } catch (err: any) {
+        if (err.code === 'P2002' && createAttempts < 3) {
+          finalOrderNumber = await this.generateUniqueOrderNumber();
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    const clientBaseUrl = (
+      process.env.CLIENT_URL ||
+      process.env.FRONTEND_URL ||
+      'http://localhost:5174'
+    ).replace(/\/+$/, '');
+    const callbackURL = (
+      dto.callbackUrl || `${clientBaseUrl}/payment/bkash/callback`
+    ).split('?')[0];
+
+    try {
+      const bkashRes = await this.bkashService.createPayment({
+        amount: totalAmount,
+        merchantInvoiceNumber: createdOrder.orderNumber,
+        callbackURL,
+        payerReference: dto.bkashPhone || dto.customerPhone,
+      });
+
+      const updatedOrder = await this.prisma.order.update({
+        where: { id: createdOrder.id },
+        data: { bkashPaymentId: bkashRes.paymentID },
+        include: { items: true },
+      });
+
+      this.logger.log(
+        `Initiated bKash checkout for order #${updatedOrder.orderNumber} (paymentID: ${bkashRes.paymentID})`,
+      );
+
+      return {
+        order: this.formatOrder(updatedOrder),
+        paymentID: bkashRes.paymentID,
+        bkashURL: bkashRes.bkashURL,
+        amount: totalAmount,
+        currency: 'BDT',
+      };
+    } catch (err: any) {
+      // Roll back the pending draft order if bKash initiation failed
+      await this.prisma.order
+        .delete({ where: { id: createdOrder.id } })
+        .catch(() => {});
+      throw err;
+    }
   }
 
   /**
@@ -677,14 +935,27 @@ export class OrdersService {
         }
       }
 
-      for (const [vendorId, totalAmount] of vendorTotals.entries()) {
+      const pmLower = String(existing.paymentMethod || '').toLowerCase();
+      const settlementGateway: 'BKASH' | 'STRIPE' | 'COD' = pmLower.includes('bkash')
+        ? 'BKASH'
+        : pmLower.includes('stripe') || pmLower.includes('card')
+          ? 'STRIPE'
+          : 'COD';
+
+      const vendorEntries = Array.from(vendorTotals.entries());
+      for (let idx = 0; idx < vendorEntries.length; idx++) {
+        const [vendorId, totalAmount] = vendorEntries[idx];
         try {
           await this.billingService.recordOrderSettlement({
             orderId: existing.orderNumber,
             customerEmail: existing.customerEmail,
             vendorId,
             totalAmount,
-            currency: 'usd',
+            currency: 'bdt',
+            paymentGateway: settlementGateway,
+            stripePaymentId: idx === 0 ? existing.stripePaymentIntentId || undefined : undefined,
+            bkashPaymentId: idx === 0 ? existing.bkashPaymentId || undefined : undefined,
+            bkashTrxId: existing.bkashTrxId || undefined,
           });
         } catch (e: any) {
           this.logger.error(

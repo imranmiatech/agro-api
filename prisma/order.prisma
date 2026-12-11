@@ -20,6 +20,8 @@ model Order {
   status                OrderStatus    @default(PENDING)
   transactionId         String?
   stripePaymentIntentId String?
+  bkashPaymentId        String?
+  bkashTrxId            String?
   courierName           String?
   trackingNumber        String?
   estimatedDelivery     String?
@@ -37,6 +39,7 @@ model Order {
   @@index([paymentStatus])
   @@index([createdAt])
   @@index([isDeleted])
+  @@index([bkashPaymentId])
   @@map("orders")
 }
 

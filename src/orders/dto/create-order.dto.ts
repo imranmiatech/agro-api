@@ -155,4 +155,21 @@ export class CreateOrderDto {
   @IsOptional()
   @IsString()
   cardholderName?: string;
+
+  // bKash Tokenized Checkout options
+  @ApiPropertyOptional({
+    example: '01770618575',
+    description: 'Optional bKash wallet phone number (payerReference)',
+  })
+  @IsOptional()
+  @IsString()
+  bkashPhone?: string;
+
+  @ApiPropertyOptional({
+    example: 'http://localhost:5174/payment/bkash/callback',
+    description: 'Frontend callback URL after bKash authorization',
+  })
+  @IsOptional()
+  @IsString()
+  callbackUrl?: string;
 }

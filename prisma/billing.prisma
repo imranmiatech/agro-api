@@ -17,6 +17,23 @@ model SavedCard {
   @@map("saved_cards")
 }
 
+model SavedBkashAccount {
+  id                String   @id @default(uuid())
+  userId            String
+  accountHolderName String
+  phoneNumber       String
+  maskedPhone       String
+  accountType       String   @default("Personal")
+  isDefault         Boolean  @default(false)
+  isVerified        Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("saved_bkash_accounts")
+}
+
 model Transaction {
   id                String         @id @default(uuid())
   orderId           String?        @unique
@@ -26,7 +43,12 @@ model Transaction {
   currency          String         @default("usd")
   commissionFee     Float
   vendorAmount      Float
+  paymentGateway    String         @default("STRIPE")
   stripePaymentId   String?        @unique
+  bkashPaymentId    String?        @unique
+  bkashTrxId        String?
+  payoutMethod      String         @default("STRIPE")
+  payoutReference   String?
   status            PaymentStatus  @default(PENDING)
   payoutStatus      PayoutStatus   @default(PENDING)
   payoutScheduledAt DateTime?
@@ -38,6 +60,7 @@ model Transaction {
   @@index([vendorId])
   @@index([status])
   @@index([payoutStatus])
+  @@index([paymentGateway])
   @@map("transactions")
 }
 

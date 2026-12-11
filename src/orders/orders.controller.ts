@@ -48,6 +48,21 @@ export class OrdersController {
     return this.ordersService.create(dto, user?.id, user);
   }
 
+  @Post('bkash/initiate')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.CREATED)
+  @ResponseMessage('bKash checkout session initiated successfully')
+  @ApiOperation({
+    summary: 'Initiate New Order Payment via bKash (Authenticated Customer)',
+    description:
+      'Creates a pending marketplace order and initiates a bKash Tokenized Checkout payment session, returning bkashURL for customer authorization.',
+  })
+  @ApiResponse({ status: 201, description: 'bKash checkout session created' })
+  async initiateBkashOrder(@Body() dto: CreateOrderDto, @Req() req: Request) {
+    const user = (req as any).user;
+    return this.ordersService.initiateBkashOrder(dto, user?.id, user);
+  }
+
   @Get()
   @UseGuards(JwtAuthGuard)
   @ResponseMessage('Orders retrieved successfully')

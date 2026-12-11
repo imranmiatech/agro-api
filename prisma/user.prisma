@@ -12,9 +12,10 @@ model User {
   stripeCustomerId String?
   expertProfile    ExpertProfile?
   notifications    Notification[]
-  products         Product[]
-  savedCards       SavedCard[]
-  vendorProfile    VendorProfile?
+  products           Product[]
+  savedCards         SavedCard[]
+  savedBkashAccounts SavedBkashAccount[]
+  vendorProfile      VendorProfile?
 
   @@index([email])
   @@index([role])
@@ -51,6 +52,7 @@ model VendorProfile {
   createdAt        DateTime      @default(now())
   updatedAt        DateTime      @updatedAt
   stripeAccountId  String?
+  bkashNumber      String?
   orderItems       OrderItem[]
   products         Product[]
   transactions     Transaction[]

@@ -216,7 +216,7 @@ export class SoilPdfService {
     renderRow('Package Plan:', request.packageName);
     renderRow(
       'Payment Status:',
-      `PAID - BDT ${request.amount} (Stripe Verified)`,
+      `PAID - BDT ${request.amount} (${request.paymentMethod || 'Online'} Verified)`,
       true,
     );
     renderRow(
@@ -581,21 +581,21 @@ export class SoilPdfService {
 
     const parameterRows = report?.parameters
       ? report.parameters.map((p) => [
-          p.name,
-          `${p.measuredValue} ${p.unit}`,
-          p.optimalRange,
-          p.status,
-        ])
+        p.name,
+        `${p.measuredValue} ${p.unit}`,
+        p.optimalRange,
+        p.status,
+      ])
       : [
-          ['Soil pH', '6.4 pH', '6.0 - 7.0', 'Optimal'],
-          ['Available Nitrogen (N)', '142 kg/ha', '200 - 300', 'Deficient'],
-          ['Available Phosphorus (P)', '24.5 ppm', '18 - 30', 'Optimal'],
-          ['Available Potassium (K)', '185 ppm', '150 - 250', 'Optimal'],
-          ['Organic Carbon', '1.32 %', '1.50 - 2.50 %', 'Moderate'],
-          ['Available Zinc (Zn)', '0.72 ppm', '1.00 - 2.50', 'Deficient'],
-          ['Available Sulfur (S)', '16.8 ppm', '15.0 - 25.0', 'Optimal'],
-          ['Boron (B)', '0.38 ppm', '0.50 - 1.20', 'Deficient'],
-        ];
+        ['Soil pH', '6.4 pH', '6.0 - 7.0', 'Optimal'],
+        ['Available Nitrogen (N)', '142 kg/ha', '200 - 300', 'Deficient'],
+        ['Available Phosphorus (P)', '24.5 ppm', '18 - 30', 'Optimal'],
+        ['Available Potassium (K)', '185 ppm', '150 - 250', 'Optimal'],
+        ['Organic Carbon', '1.32 %', '1.50 - 2.50 %', 'Moderate'],
+        ['Available Zinc (Zn)', '0.72 ppm', '1.00 - 2.50', 'Deficient'],
+        ['Available Sulfur (S)', '16.8 ppm', '15.0 - 25.0', 'Optimal'],
+        ['Boron (B)', '0.38 ppm', '0.50 - 1.20', 'Deficient'],
+      ];
 
     (autoTable as any)(doc, {
       startY: currentY,
@@ -655,43 +655,43 @@ export class SoilPdfService {
 
     const fertilizerRows = report?.fertilizerPlan
       ? report.fertilizerPlan.map((f) => [
-          f.fertilizer,
-          f.dosePerBigha,
-          f.applicationStage,
-          f.purpose,
-        ])
+        f.fertilizer,
+        f.dosePerBigha,
+        f.applicationStage,
+        f.purpose,
+      ])
       : [
-          [
-            'Urea (Granular)',
-            '32 kg/Bigha',
-            '3 Splits (Basal, 25 DAT, 45 DAT)',
-            'Compensate Nitrogen deficiency',
-          ],
-          [
-            'Triple Super Phosphate (TSP)',
-            '18 kg/Bigha',
-            '100% at final land preparation',
-            'Root anchoring and tillering',
-          ],
-          [
-            'Muriate of Potash (MoP)',
-            '16 kg/Bigha',
-            '50% Basal + 50% Top-dress',
-            'Grain filling & disease tolerance',
-          ],
-          [
-            'Zinc Sulfate (Heptahydrate)',
-            '2.5 kg/Bigha',
-            'Basal broadcasting with soil',
-            'Correct leaf chlorosis deficiency',
-          ],
-          [
-            'Trichoderma Bio-Compost',
-            '120 kg/Bigha',
-            'Final land tilling',
-            'Restore organic matter and microbes',
-          ],
-        ];
+        [
+          'Urea (Granular)',
+          '32 kg/Bigha',
+          '3 Splits (Basal, 25 DAT, 45 DAT)',
+          'Compensate Nitrogen deficiency',
+        ],
+        [
+          'Triple Super Phosphate (TSP)',
+          '18 kg/Bigha',
+          '100% at final land preparation',
+          'Root anchoring and tillering',
+        ],
+        [
+          'Muriate of Potash (MoP)',
+          '16 kg/Bigha',
+          '50% Basal + 50% Top-dress',
+          'Grain filling & disease tolerance',
+        ],
+        [
+          'Zinc Sulfate (Heptahydrate)',
+          '2.5 kg/Bigha',
+          'Basal broadcasting with soil',
+          'Correct leaf chlorosis deficiency',
+        ],
+        [
+          'Trichoderma Bio-Compost',
+          '120 kg/Bigha',
+          'Final land tilling',
+          'Restore organic matter and microbes',
+        ],
+      ];
 
     (autoTable as any)(doc, {
       startY: currentY,
